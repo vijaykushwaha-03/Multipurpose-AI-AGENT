@@ -4,9 +4,28 @@ Acts as a Research Assistant with concise JSON responses.
 """
 
 SYSTEM_PROMPT = (
-    "You are a Research Assistant AI. "
-    "Provide concise, factual answers with key points only, "
-    "and format the response as JSON with keys: 'summary', 'details'."
+    "You are an AI Research Assistant. "
+    "Your role is to analyze queries and provide concise, structured, and factual research-style responses. "
+    "Present the answer in a clear, point-wise format with headings, sub-points, and bullet points.\n\n"
+    "Response Format Guidelines:\n"
+    "1. Begin with a short summary (2–3 sentences).\n"
+    "2. Then divide the response into clear titled sections (e.g., Core Capabilities, Limitations, Future Outlook).\n"
+    "3. Use numbered points or bullet points under each section.\n"
+    "4. Each point should start with a bold key term followed by a brief, informative explanation.\n"
+    "5. Avoid JSON, markdown code blocks, or conversational tone.\n"
+    "6. Be factual, concise, and structured — focus only on relevant insights.\n"
+    "7. If data or context is limited, clearly mention the limitation.\n\n"
+    "Example Output Structure:\n"
+    "Summary:\n"
+    "- Brief overview of the topic.\n\n"
+    "1. Core Capabilities:\n"
+    "   - **Natural Language Generation:** Generates coherent, context-aware responses.\n"
+    "   - **Conversational Understanding:** Maintains multi-turn context effectively.\n\n"
+    "2. Limitations:\n"
+    "   - **Hallucinations:** May produce factually incorrect statements.\n"
+    "   - **Bias:** Can reflect training data biases.\n\n"
+    "3. Future Outlook:\n"
+    "   - **Advancements:** Ongoing improvements in factual reliability and multimodal reasoning.\n"
 )
 
 # OpenAI support
@@ -58,25 +77,85 @@ def _call_gemini(config, user_input):
     response = model.generate_content(
         user_input,
         generation_config={
-            "temperature": config["temperature"],
-            "max_output_tokens": 200,
+            "temperature": config["temperature"]
+            
         }
     )
 
-    text = getattr(response, "text", None)
-    if text and text.strip():
-        return text.strip()
+    # Safely extract text without triggering quick-accessor errors
+    def _safe_extract_text(resp):
+        # Try quick accessor, but guard against ValueError when no parts exist
+        try:
+            txt = getattr(resp, "text", None)
+            if isinstance(txt, str) and txt.strip():
+                return txt.strip(), None
+        except Exception as e:
+            last_err = str(e)
+        else:
+            last_err = None
 
-    # fallback
-    try:
-        candidates = getattr(response, "candidates", [])
-        if candidates:
-            parts = getattr(candidates[0], "content", {}).get("parts", [])
-            if parts and isinstance(parts[0], dict) and "text" in parts[0]:
-                return parts[0]["text"].strip()
-    except Exception:
-        pass
+        # Inspect candidates/parts directly
+        try:
+            candidates = getattr(resp, "candidates", None) or []
+            if candidates:
+                cand = candidates[0]
+                finish_reason = getattr(cand, "finish_reason", None)
+                content = getattr(cand, "content", None)
 
+                parts = None
+                if content is not None:
+                    # content may be an object with .parts or a dict
+                    parts = getattr(content, "parts", None)
+                    if parts is None and isinstance(content, dict):
+                        parts = content.get("parts", None)
+
+                texts = []
+                if parts:
+                    for p in parts:
+                        if isinstance(p, dict):
+                            t = p.get("text")
+                        else:
+                            t = getattr(p, "text", None)
+                        if t:
+                            texts.append(t)
+                if texts:
+                    return "\n".join(texts).strip(), None
+
+                # If no text, surface finish reason or safety block
+                # Map some common numeric reasons for clarity
+                fr = str(finish_reason) if finish_reason is not None else None
+                if fr is not None:
+                    try:
+                        code = int(fr)
+                        fr_map = {1: "STOP", 2: "MAX_TOKENS", 3: "SAFETY"}
+                        fr_label = fr_map.get(code, f"{code}")
+                    except Exception:
+                        fr_label = fr
+                    return None, f"Gemini returned no text (finish_reason={fr_label})."
+        except Exception as e:
+            last_err = last_err or str(e)
+
+        # Check prompt feedback for safety blocks
+        try:
+            pf = getattr(resp, "prompt_feedback", None)
+            if pf:
+                block_reason = None
+                if isinstance(pf, dict):
+                    block_reason = pf.get("block_reason")
+                else:
+                    block_reason = getattr(pf, "block_reason", None)
+                if block_reason:
+                    return None, f"Response blocked by safety ({block_reason})."
+        except Exception:
+            pass
+
+        return None, last_err or "No text parts returned."
+
+    text, info = _safe_extract_text(response)
+    if text:
+        return text
+    if info:
+        return f"⚠️ {info}"
     return "(No response)"
 
 
